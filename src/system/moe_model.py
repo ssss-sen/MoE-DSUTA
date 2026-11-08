@@ -8,6 +8,7 @@ from typing import List, Callable
 from .moe_conv import MoEConv1dLayer
 from .moe_normalization import MoENormalizationLayer
 from .moe_proj import MoELinearLayer
+from .moe_lora import MoELoRALinear
 from .router import MLPRouter
 from .utils import set_nested_attr
 from .loss import softmax_entropy
@@ -107,6 +108,24 @@ class MoETTA(nn.Module):
         self.rg_cfg = str(route_granularity or "native")     # [RG]
         # [ES] 分层专家数：形如 "1-8:9,11-59:4,64-107:1"（idx 段:专家数），未命中段用 num_expert
         self.es_cfg = str(expert_schedule or "")
+
+        # [LORA_MOE] 配置
+        self.lora_moe = []
+        self.lora_cfg = {
+            "targets": [t.strip() for t in os.environ.get("MOE_LORA_TARGET", "").split(",") if t.strip()],
+            "E": int(os.environ.get("MOE_LORA_E", "8") or 8),
+            "r": int(os.environ.get("MOE_LORA_R", "8") or 8),
+            "K": int(os.environ.get("MOE_LORA_K", "2") or 2),
+            "bal": float(os.environ.get("MOE_LORA_BAL", "0") or 0),
+        }
+        self.no_conv_moe = os.environ.get("MOE_NO_CONV_MOE", "0").strip() == "1"
+        self.no_ln_moe = os.environ.get("MOE_NO_LN_MOE", "0").strip() == "1"
+        self.freeze_conv = os.environ.get("MOE_FREEZE_CONV", "0").strip() == "1"
+        self.no_ln_moe = os.environ.get("MOE_NO_LN_MOE", "0").strip() == "1"
+        if self.lora_cfg["targets"]:
+            print("[LORA_MOE] targets=%s E=%d r=%d K=%d bal=%s no_conv_moe=%s"
+                  % (self.lora_cfg["targets"], self.lora_cfg["E"], self.lora_cfg["r"],
+                     self.lora_cfg["K"], self.lora_cfg["bal"], self.no_conv_moe), flush=True)
         self._es_segments = []
         for seg in self.es_cfg.split(","):
             seg = seg.strip()
@@ -169,6 +188,16 @@ class MoETTA(nn.Module):
                     self.normal_layers.append(mod)
                     current_fps = current_fps / stride
                     continue
+                if self.freeze_conv:
+                    idx += 1
+                    current_fps = current_fps / stride
+                    continue
+                if self.no_conv_moe:
+                    mod.requires_grad_(True)
+                    self.normal_layers.append(mod)
+                    idx += 1
+                    current_fps = current_fps / stride
+                    continue
 
                 new_mod = MoEConv1dLayer(
                     idx=idx,
@@ -202,6 +231,11 @@ class MoETTA(nn.Module):
                     mod.requires_grad_(True)
                     self.normal_layers.append(mod)
                     continue
+                if self.no_ln_moe:
+                    mod.requires_grad_(True)
+                    self.normal_layers.append(mod)
+                    idx += 1
+                    continue
                 new_mod = MoENormalizationLayer(
                     idx=idx,
                     num_expert=self._expert_for_idx(idx),   # [ES] 分层专家数
@@ -225,6 +259,16 @@ class MoETTA(nn.Module):
                 idx += 1
 
             elif isinstance(mod, nn.Linear):
+                if self.lora_cfg["targets"] and any(t in name for t in self.lora_cfg["targets"]):
+                    new_mod = MoELoRALinear(
+                        idx=idx, base_mod=mod,
+                        num_expert=self.lora_cfg["E"], rank=self.lora_cfg["r"],
+                        topk=self.lora_cfg["K"], bal=self.lora_cfg["bal"],
+                        device=self.device)
+                    set_nested_attr(self.model, name, new_mod)
+                    self.lora_moe.append(new_mod)
+                    idx += 1
+                    continue
                 # BUG-004 决策 B-2：Linear 保持为原始共享层，不 MoE 化。
                 # 理由：MoETTA 论文只专家化 LayerNorm；本仓库 SUTA 基线也只更新 feature conv+LN、
                 # encoder 线性权重冻结 —— 因此 MoE-SUTA 与 SUTA 的可比差异应落在 LN/conv 的专家增量上。
@@ -582,6 +626,8 @@ class MoETTA(nn.Module):
         for mod in self.model.modules():
             if isinstance(mod, (MoENormalizationLayer, MoEConv1dLayer)):
                 params.extend(mod.get_trainable_params())
+        for m in getattr(self, "lora_moe", []):
+            params.extend(m.get_trainable_params())
         for m in self.normal_layers:
             for name, p in m.named_parameters():
                 if name in ["weight", "bias"]:  # weight is scale, bias is shift

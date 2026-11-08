@@ -155,6 +155,9 @@ class SUTASystem(object):
             if _r is not None:
                 for _p in _r.parameters():
                     ex_ids.add(id(_p))
+        for m in getattr(self.model, "lora_moe", None) or []:
+            for _p in m.get_trainable_params():
+                ex_ids.add(id(_p))
         grp_ex = [p for p in params if id(p) in ex_ids]
         grp_rest = [p for p in params if id(p) not in ex_ids]
         if not grp_ex:
@@ -224,8 +227,12 @@ class SUTASystem(object):
         _cache = getattr(self, "_l2_init_dev", None)
         if _cache is None:
             _cache = self._l2_init_dev = {}
+        import os as _osl
+        _scope = _osl.environ.get("MOE_L2_SCOPE", "all").strip()
         for name, param in self.model.named_parameters():
             if not param.requires_grad:
+                continue
+            if _scope == "shared" and ("experts" in name or "router" in name):
                 continue
             _ref = _cache.get(name)
             if _ref is None or _ref.device != param.device:
@@ -486,6 +493,11 @@ class SUTASystem(object):
         if nb_ratio < self.config.get("nb_threshold", 0.2):
             loss = loss + self.config.get("blank_coef", 0.1) * blank_prob
             record["blank_penalty"] = blank_prob.item()
+        # [LORA_BAL] LoRA-MoE 均衡损失
+        _bl = sum(float(m.lb_loss) * m.bal for m in getattr(self.model, "lora_moe", []))
+        if _bl:
+            loss = loss + _bl
+            record["lora_bal"] = _bl
         # [MOETTA_FILTER] 官方 MoETTA 的"动态阈值过滤 + 熵重加权"（Eq.8-10）
         #   用模型 forward 已算好的 valid_mask / current_coeff；env MOE_MOETTA_FILTER=1 才启用（默认关）
         #   实现：loss += (加权熵 − 原熵)·em_coef ⇒ 等价于把熵项替换成 Eq.9 的形式

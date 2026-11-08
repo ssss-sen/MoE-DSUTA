@@ -177,3 +177,10 @@ results/
 /_fix_*.py
 prog.sh
 sl_batch.log
+
+# 服务器带回来的实验垃圾
+*.out
+*.tar.gz
+.vscode/
+*.bak*
+*.pid

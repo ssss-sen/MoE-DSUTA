@@ -84,6 +84,11 @@ def _moe_suta_adapt_loss_only(self, wavs, record=None):
     if nb_ratio < self.config.get("nb_threshold", 0.2):
         loss = loss + self.config.get("blank_coef", 0.1) * blank_prob
         record["blank_penalty"] = blank_prob.item()
+    # [LORA_BAL] LoRA-MoE 均衡损失（与 suta.py::moe_suta_adapt 同款）
+    _bl = sum(float(m.lb_loss) * m.bal for m in getattr(self.model, "lora_moe", []))
+    if _bl:
+        loss = loss + _bl
+        record["lora_bal"] = _bl
     # [MOETTA_FILTER] 官方 MoETTA 的"动态阈值过滤 + 熵重加权"（Eq.8-10）
     #   用模型 forward 已算好的 valid_mask / current_coeff；env MOE_MOETTA_FILTER=1 才启用（默认关）
     #   实现：loss += (加权熵 − 原熵)·em_coef ⇒ 等价于把熵项替换成 Eq.9 的形式
@@ -313,6 +318,37 @@ def snapshot_cpu(system, key):
     system.history[key] = (_snap_copy(_snap_model_state(system)), opt_state, None)
 
 
+def _isolate_step(opt_state):
+    """把优化器状态里的 step 换成全新标量，避免 load_state_dict 后 Adam 原地自增改写存档。
+
+    PyTorch 的 load_state_dict 对 step 不做 cast/拷贝（非 capturable、非 fused 时原样返回），
+    所以读档后优化器状态里的 step 与存档共用同一块内存，Adam 每步 step += 1 就把存档改掉。
+    这里做浅拷贝：只给 step 换新张量，exp_avg / exp_avg_sq 不动（CPU 模式下它们本来就会被 cast 拷贝）。
+    """
+    if not isinstance(opt_state, dict):
+        return opt_state
+    st = opt_state.get("state", {})
+    if not isinstance(st, dict):
+        return opt_state
+    out = dict(opt_state)
+    new_state = {}
+    n = 0
+    for k, v in st.items():
+        if isinstance(v, dict):
+            nv = dict(v)
+            if "step" in nv and torch.is_tensor(nv["step"]):
+                nv["step"] = torch.tensor(float(nv["step"]))
+                n += 1
+            new_state[k] = nv
+        else:
+            new_state[k] = v
+    out["state"] = new_state
+    if n and not globals().get("_STEP_ISO_LOGGED", False):
+        print("[STEP_ISO] 读档时隔离 %d 个 step 标量（存档不再被 Adam 改写）" % n, flush=True)
+        globals()["_STEP_ISO_LOGGED"] = True
+    return out
+
+
 def load_snapshot_cpu(system, key):
     model_state, opt_state, _ = system.history[key]
     if _snap_trainable_only():
@@ -328,6 +364,8 @@ def load_snapshot_cpu(system, key):
         # 而是把快照里的张量直接挂到优化器状态上；随后 Adam 的原地更新会把快照本身改写掉。
         # 所以喂进去之前必须先深拷贝一份（DSUTA 原版 load_snapshot 也是这么做的）。
         opt_state = deepcopy(opt_state)
+    if opt_state is not None:
+        opt_state = _isolate_step(opt_state)
     if opt_state is not None and getattr(system, "optimizer", None) is not None:
         # [FS_SLOW_PATCH] 只接收 Adam state; PyTorch load_state_dict 会用保存方的
         #   param_groups 超参覆盖接收方 => 会把慢模型 shared 组 lr=0 复制到快模型。
@@ -677,7 +715,7 @@ class MOE_DSUTAStrategy(IStrategy):
         else:
             print("[DYN_PARTIAL] 未知 MOE_DYN_PARTIAL=%r ⇒ 回退全量重置" % mode, flush=True)
             return False
-        init_sd = sys_.history["init"][0]
+        init_sd = sys_.history.get("domain", sys_.history["init"])[0]
         sel = {}
         miss = []
         for k in keys:
