@@ -391,7 +391,7 @@ class MOE_DSUTAStrategy(IStrategy):
             if _r is not None:
                 for _p in _r.parameters():
                     _p.grad = None
-            for _n in ("experts_weight", "experts_bias"):
+            for _n in ("experts_weight", "experts_bias", "experts_A", "experts_B"):
                 _p = getattr(_m, _n, None)
                 if not isinstance(_p, _tt.nn.Parameter) or _p.grad is None:
                     continue
@@ -470,7 +470,7 @@ class MOE_DSUTAStrategy(IStrategy):
                 _t = getattr(_m, _n, None)
                 if isinstance(_t, torch.nn.Parameter):
                     sh_ids.add(id(_t))
-            for _n in ("experts_weight", "experts_bias"):
+            for _n in ("experts_weight", "experts_bias", "experts_A", "experts_B"):
                 _t = getattr(_m, _n, None)
                 if isinstance(_t, torch.nn.Parameter):
                     ex_ids.add(id(_t))
@@ -681,7 +681,7 @@ class MOE_DSUTAStrategy(IStrategy):
                 if isinstance(_p, torch.nn.Parameter):
                     shared_k.append(nm + "." + pn)
                     shared_p.append(_p)
-            for pn in ("experts_weight", "experts_bias"):
+            for pn in ("experts_weight", "experts_bias", "experts_A", "experts_B"):
                 _p = getattr(mod, pn, None)
                 if isinstance(_p, torch.nn.Parameter):
                     expert_k.append(nm + "." + pn)
@@ -893,8 +893,39 @@ class MOE_DSUTAStrategy(IStrategy):
             if self._warm_n % 20 == 0:
                 print("[WARM] in-window #%d (t=%d, steps=%d, until=%d, extra=%d)"
                       % (self._warm_n, self.timestep, _nsteps, self._warm_until, self._warm_k), flush=True)
+        _rec = {}
         for _ in range(_nsteps):
-            self.system.moe_suta_adapt(wavs=[sample["wav"]], record={})
+            self.system.moe_suta_adapt(wavs=[sample["wav"]], record=_rec)
+        # [WARM_SHIFT_PATCH] 无重置的边界预热：MOE_WARM_SHIFT=1 时用样本级 e_loss 尖峰检测域切换，
+        #   命中后 _warm_until 内的样本快路径步数 ×MOE_WARM_MULT（默认 2）。默认 0 = 原行为。
+        # [BOUND_DENSE_PATCH] 边界密集提交：MOE_BOUND_DENSE=1 时，同款尖峰命中后 _bdense_until 内
+        #   慢路径提交频率 update_freq -> MOE_BOUND_DENSE_U（默认 2）。默认 0 = 原行为。
+        _ws_on = int(os.environ.get("MOE_WARM_SHIFT", "0") or 0) == 1
+        _bd_on = int(os.environ.get("MOE_BOUND_DENSE", "0") or 0) == 1
+        if _ws_on or _bd_on:
+            try:
+                _el = float(_rec.get("e_loss", 0.0) or 0.0)
+                _ema = getattr(self, "_ws_ema", None)
+                self._ws_ema = _el if _ema is None else (0.9 * _ema + 0.1 * _el)
+                _f = float(os.environ.get("MOE_WARM_FACTOR", "1.3") or 1.3)
+                # [BOUND_DENSE_PATCH] 冷静期必须独立于 warm（密集-only 模式也会维护 _ws_refr）
+                if _ema is not None and _el > _f * _ema and self.timestep >= getattr(self, "_ws_refr", 0):
+                    _gap = int(os.environ.get("MOE_SPIKE_GAP", "30") or 30)
+                    self._ws_refr = self.timestep + _gap
+                    if _ws_on:
+                        self._warm_until = self.timestep + int(os.environ.get("MOE_WARM_WIN", "10") or 10)
+                        self._warm_mult = int(os.environ.get("MOE_WARM_MULT", "2") or 2)
+                        self._ws_n = getattr(self, "_ws_n", 0) + 1
+                        print("[WARM_SHIFT] spike t=%d e_loss=%.3f ema=%.3f -> warm until %d (x%d) #%d"
+                              % (self.timestep, _el, _ema, self._warm_until, self._warm_mult, self._ws_n), flush=True)
+                    if _bd_on:
+                        _bd_w = int(os.environ.get("MOE_BOUND_DENSE_W", "8") or 8)
+                        self._bdense_until = self.timestep + _bd_w
+                        self._bd_n = getattr(self, "_bd_n", 0) + 1
+                        print("[BOUND_DENSE] spike t=%d e_loss=%.3f -> dense commit until %d #%d"
+                              % (self.timestep, _el, self._bdense_until, self._bd_n), flush=True)
+            except Exception as _e:
+                print("[WARM_SHIFT] failed: %s" % _e, flush=True)
         # [BR] 该样本适应结束：把本样本统计量并入 EMA，供下一条样本做 batch 级专家决策
         if getattr(self.system.model, "batch_route_cfg", False):
             self.system.model.update_batch_stats()
@@ -932,7 +963,15 @@ class MOE_DSUTAStrategy(IStrategy):
             _sb_need = self.memory.max_size if self._sb_slide else _sb_k
             _sb_fire = (self._sb_since >= _sb_k) and (len(self.memory.data) >= min(_sb_need, self.memory.max_size))
         else:
-            _sb_fire = ((self.timestep + 1) % self.update_freq == 0)
+            # [BOUND_DENSE_PATCH] 边界密集提交：_bdense_until 内提交频率换成 MOE_BOUND_DENSE_U
+            _bd_u = 0
+            if int(os.environ.get("MOE_BOUND_DENSE", "0") or 0) == 1:
+                if self.timestep < getattr(self, "_bdense_until", 0):
+                    _bd_u = int(os.environ.get("MOE_BOUND_DENSE_U", "2") or 2)
+            if _bd_u > 0:
+                _sb_fire = ((self.timestep + 1) % _bd_u == 0)
+            else:
+                _sb_fire = ((self.timestep + 1) % self.update_freq == 0)
         # [SEG] fire by total audio seconds in buffer (stateless: safe across clears/resets)
         if getattr(self, "_seg_sec", 0) > 0:
             _seg_dur = sum(len(_s["wav"]) for _s in self.memory.data) / 16000.0
@@ -956,6 +995,58 @@ class MOE_DSUTAStrategy(IStrategy):
             self.slow_system.eval()
             record = {}
             _seg_wavs = [s["wav"] for s in self.memory.data]
+            # [GUARD_COMMIT_PATCH] 验货再提交：MOE_GUARD_COMMIT=1 时，
+            #   先量"start 状态在本窗口的损失" L0，适应后再量 L1；
+            #   L1 > L0*(1+margin) ⇒ 跳过本次 commit（start 锚点不被污染）。默认 0 = 原行为。
+            _guard = int(os.environ.get("MOE_GUARD_COMMIT", "0") or 0) == 1
+            _gm = float(os.environ.get("MOE_GUARD_MARGIN", "0.05") or 0.05)
+            _L0, _skip = None, False
+            if _guard and _seg_wavs:
+                try:
+                    _L0 = float(self.slow_system.calc_suta_loss(_seg_wavs)["total_loss"])
+                except Exception:
+                    try:
+                        _L0 = sum(self.slow_system.calc_suta_loss([_w])["total_loss"]
+                                  for _w in _seg_wavs) / max(1, len(_seg_wavs))
+                    except Exception as _e2:
+                        print("[GUARD] L0 failed both ways: %s" % _e2, flush=True)
+            # [DUAL_ANCHOR_PATCH] 双锚点：维护慢速 domain 锚（每 MOE_DOMAIN_REFRESH 次提交快照一次），
+            #   提交时若 domain 状态在本窗口损失显著低于 start 状态 ⇒ 本次从 domain 恢复（起点选择）。
+            #   缺 domain 快照时用 init 兜底。默认 0 = 原行为。
+            _dual = int(os.environ.get("MOE_DUAL_ANCHOR", "0") or 0) == 1
+            if _dual and _seg_wavs:
+                try:
+                    _dm = float(os.environ.get("MOE_DOMAIN_MARGIN", "0.05") or 0.05)
+                    _refr = int(os.environ.get("MOE_DOMAIN_REFRESH", "100") or 100)
+                    if _L0 is None:
+                        _L0 = float(self.slow_system.calc_suta_loss(_seg_wavs)["total_loss"])
+                    _use_dom = False
+                    # [DUAL_ANCHOR_FIX] state_dict() 是浅拷贝（引用原张量），load_state_dict 原地写 ⇒ 必须 clone
+                    _cur = {_k: _v.detach().clone() for _k, _v in self.slow_system.model.state_dict().items()}
+                    _dom_sd = self.slow_system.history.get("domain", self.slow_system.history["init"])[0]
+                    # [DUAL_ANCHOR_FIX2] TRAINABLE_ONLY 快照只含可训练参数 ⇒ 必须 strict=False
+                    self.slow_system.model.load_state_dict(_dom_sd, strict=False)
+                    self.slow_system.eval()
+                    try:
+                        _Ld = float(self.slow_system.calc_suta_loss(_seg_wavs)["total_loss"])
+                    except Exception:
+                        _Ld = sum(self.slow_system.calc_suta_loss([_w])["total_loss"]
+                                  for _w in _seg_wavs) / max(1, len(_seg_wavs))
+                    if _Ld < _L0 * (1.0 - _dm):
+                        _use_dom = True
+                    else:
+                        self.slow_system.model.load_state_dict(_cur, strict=False)
+                        self.slow_system.eval()
+                    self._dual_n = getattr(self, "_dual_n", 0) + 1
+                    self._dual_use = getattr(self, "_dual_use", 0) + (1 if _use_dom else 0)
+                    if self._dual_n % 100 == 0:
+                        print("[DUAL_ANCHOR] commits=%d use_domain=%d (%.0f%%)"
+                              % (self._dual_n, self._dual_use, 100.0 * self._dual_use / max(1, self._dual_n)), flush=True)
+                    if _use_dom:
+                        print("[DUAL_ANCHOR] t=%d use domain (Ld=%.3f < L0=%.3f)"
+                              % (self.timestep + 1, _Ld, _L0), flush=True)
+                except Exception as _e:
+                    print("[DUAL_ANCHOR] failed: %s" % _e, flush=True)
             if getattr(self, "_seg_sec", 0) > 0 and _seg_wavs:
                 import numpy as _np
                 # concatenate as ARRAYS, never as list(wav): the processor rejects
@@ -987,7 +1078,25 @@ class MOE_DSUTAStrategy(IStrategy):
                                  getattr(self, "_leak_scope", "all")), flush=True)
                 except Exception as _e:
                     print("[LEAK_BETA] failed: %s" % _e, flush=True)
-            snapshot_cpu(self.slow_system, "start")
+            # [GUARD_COMMIT_PATCH] 判定：适应后的损失若显著劣于 start 状态 ⇒ 跳过 commit
+            if _guard and _L0 is not None:
+                _L1 = float(record.get("total_loss", 0.0) or 0.0)
+                _skip = _L1 > _L0 * (1.0 + _gm)
+                self._guard_n = getattr(self, "_guard_n", 0) + 1
+                self._guard_skip = getattr(self, "_guard_skip", 0) + (1 if _skip else 0)
+                if self._guard_n % 100 == 0:
+                    print("[GUARD] commits=%d skips=%d (skip率 %.0f%%)"
+                          % (self._guard_n, self._guard_skip, 100.0 * self._guard_skip / self._guard_n), flush=True)
+                if _skip:
+                    print("[GUARD] skip commit t=%d L0=%.3f L1=%.3f margin=%.2f"
+                          % (self.timestep + 1, _L0, _L1, _gm), flush=True)
+            if not _skip:
+                snapshot_cpu(self.slow_system, "start")
+            # [DUAL_ANCHOR_FIX] domain 锚在"适应并提交之后"快照（存适应后状态，而非 start 状态）
+            if _dual and getattr(self, "_dual_n", 0) > 0:
+                _refr2 = int(os.environ.get("MOE_DOMAIN_REFRESH", "100") or 100)
+                if getattr(self, "_dual_n", 0) % _refr2 == 0:
+                    snapshot_cpu(self.slow_system, "domain")
             if not (getattr(self, "_sb_win", 0) > 0 and getattr(self, "_sb_slide", 0)):
                 self.memory.clear()
             torch.cuda.empty_cache()
@@ -1114,7 +1223,14 @@ class MOE_DSUTAStrategy(IStrategy):
                 _rs = []
                 for _m in getattr(_sys.model, "moe_layer", []):
                     try:
-                        _ew = _m.experts_weight.data.float()
+                        if getattr(_m, "lora_r", 0) > 0:
+                            _ew = torch.einsum(
+                                "eor,erd->eod",
+                                _m.experts_B.data.float(),
+                                _m.experts_A.data.float().reshape(_m.num_expert, _m.lora_r, -1),
+                            ).reshape(_m.num_expert, -1)
+                        else:
+                            _ew = _m.experts_weight.data.float()
                         _bn = float(_m.weight.data.float().norm())
                         if _bn <= 0:
                             continue

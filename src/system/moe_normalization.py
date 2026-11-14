@@ -225,9 +225,23 @@ class MoENormalizationLayer(nn.Module):
         # 路由器
         if self_router:
             in_features = self.weight.numel()
-            self.router = nn.Linear(in_features, num_expert, device=device)
-            nn.init.xavier_normal_(self.router.weight)
-            nn.init.zeros_(self.router.bias)
+            # [ROUTER_MLP_PATCH] MOE_ROUTER_MLP=1 时路由器升级为 2 层 MLP（in→hid→E）。默认 0 = 原行为。
+            import os as _os_rm
+            if int(_os_rm.environ.get("MOE_ROUTER_MLP", "0") or 0) == 1:
+                _hid = int(_os_rm.environ.get("MOE_ROUTER_HID", "64") or 64)
+                self.router = nn.Sequential(
+                    nn.Linear(in_features, _hid, device=device),
+                    nn.ReLU(),
+                    nn.Linear(_hid, num_expert, device=device),
+                )
+                for _l in (self.router[0], self.router[2]):
+                    nn.init.xavier_normal_(_l.weight)
+                    nn.init.zeros_(_l.bias)
+                print("[ROUTER_MLP] idx=%d in=%d hid=%d E=%d" % (idx, in_features, _hid, num_expert), flush=True)
+            else:
+                self.router = nn.Linear(in_features, num_expert, device=device)
+                nn.init.xavier_normal_(self.router.weight)
+                nn.init.zeros_(self.router.bias)
         else:
             self.router = None
         # 路由配置

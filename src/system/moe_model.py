@@ -358,6 +358,10 @@ class MoETTA(nn.Module):
         if self.expert_init_cfg == "base":
             _maxdiff, _nb = 0.0, 0
             for m in self.moe_layer:
+                if getattr(m, "lora_r", 0) > 0:
+                    print("[EXPERT_INIT] 跳过 lora 卷积层 idx=%s（低秩专家不走 base-init）"
+                          % getattr(m, "idx", "?"), flush=True)
+                    continue
                 m.experts_weight.data.copy_(
                     m.weight.data.unsqueeze(0).expand_as(m.experts_weight))
                 _maxdiff = max(_maxdiff, float(

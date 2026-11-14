@@ -147,7 +147,7 @@ class SUTASystem(object):
         ex_ids = set()
         layers = getattr(self.model, "moe_layer", None) or []
         for m in layers:
-            for nm in ("experts_weight", "experts_bias"):
+            for nm in ("experts_weight", "experts_bias", "experts_A", "experts_B"):
                 _p = getattr(m, nm, None)
                 if isinstance(_p, torch.nn.Parameter):
                     ex_ids.add(id(_p))
@@ -470,7 +470,13 @@ class SUTASystem(object):
             loss += d_loss * self.config["div_coef"]
             record["d_loss"] = d_loss.item()
 
-        if self.config.get("l2_coef", 0.0) > 0:
+        # [L2_EVERY_PATCH] MOE_L2_EVERY=N>1 时 l2 每 N 步算一次（默认 1 = 每步，原行为逐位不变）
+        import os as _osl2
+        _l2e = int(_osl2.environ.get("MOE_L2_EVERY", "1") or 1)
+        if _l2e > 1 and not getattr(self, "_l2e_logged", False):
+            print("[L2_EVERY] every=%d (l2 每 %d 步一次)" % (_l2e, _l2e), flush=True)
+            self._l2e_logged = True
+        if self.config.get("l2_coef", 0.0) > 0 and (self.adapt_count % _l2e == 0):
             l2_loss = self.l2_loss()
             loss += l2_loss * self.config.get("l2_coef", 0.0)
             record["l2_loss"] = l2_loss.item()

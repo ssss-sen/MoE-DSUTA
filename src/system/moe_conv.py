@@ -163,40 +163,64 @@ class MoEConv1dLayer(nn.Module):
 
         # 初始化专家参数
         weight_shape = self.weight.shape
-        self.experts_weight = nn.Parameter(
-            torch.randn((num_expert,) + tuple(weight_shape), device=device)
-        )
-        
+        # [CONV_LORA_PATCH] 卷积专家低秩化：MOE_CONV_LORA_R>0 时专家 = B_e @ A_e 低秩对
+        #   （A 随机小、B 零初始化 ⇒ 零出生语义保留；默认 0 = 原行为逐位不变）
+        import os as _os_cl
+        self.lora_r = int(_os_cl.environ.get("MOE_CONV_LORA_R", "0") or 0)
+        if self.lora_r > 0:
+            assert self.lora_r < min(weight_shape[0], weight_shape[1]), \
+                "[CONV_LORA] lora_r 必须小于卷积输入/输出通道"
+            self.experts_A = nn.Parameter(
+                torch.randn((num_expert, self.lora_r, weight_shape[1], weight_shape[2]), device=device) * 0.01)
+            self.experts_B = nn.Parameter(
+                torch.zeros((num_expert, weight_shape[0], self.lora_r), device=device))
+            print("[CONV_LORA] idx=%d E=%d r=%d (专家=B@A 低秩，零出生)" % (idx, num_expert, self.lora_r), flush=True)
+        else:
+            self.experts_weight = nn.Parameter(
+                torch.randn((num_expert,) + tuple(weight_shape), device=device)
+            )
+            # 缩放专家参数
+            w_norm = torch.norm(self.weight).item()
+            expert_w_norm = torch.norm(self.experts_weight.view(num_expert, -1), dim=1)
+            factor_w = (randomness * w_norm / expert_w_norm).view(
+                num_expert, *([1] * len(weight_shape))
+            )
+            self.experts_weight.data *= factor_w
+
         if self.has_bias:
             bias_shape = self.bias.shape
             self.experts_bias = nn.Parameter(
                 torch.randn((num_expert,) + tuple(bias_shape), device=device)
             )
-        else:
-            self.register_buffer("experts_bias", torch.empty(0, device=device))
-
-        # 缩放专家参数
-        w_norm = torch.norm(self.weight).item()
-        expert_w_norm = torch.norm(self.experts_weight.view(num_expert, -1), dim=1)
-        factor_w = (randomness * w_norm / expert_w_norm).view(
-            num_expert, *([1] * len(weight_shape))
-        )
-        self.experts_weight.data *= factor_w
-
-        if self.has_bias:
             b_norm = torch.norm(self.bias).item()
             expert_b_norm = torch.norm(self.experts_bias.view(num_expert, -1), dim=1)
             factor_b = (randomness * b_norm / expert_b_norm).view(
                 num_expert, *([1] * len(bias_shape))
             )
             self.experts_bias.data *= factor_b
+        else:
+            self.register_buffer("experts_bias", torch.empty(0, device=device))
 
         # 路由器 - Conv1d 特征提取一般按通道计算(in_channels)
         if self_router:
             in_features = base_mod.in_channels
-            self.router = nn.Linear(in_features, num_expert, device=device)
-            nn.init.xavier_normal_(self.router.weight)
-            nn.init.zeros_(self.router.bias)
+            # [ROUTER_MLP_PATCH] MOE_ROUTER_MLP=1 时路由器升级为 2 层 MLP（in→hid→E）。默认 0 = 原行为。
+            import os as _os_rm
+            if int(_os_rm.environ.get("MOE_ROUTER_MLP", "0") or 0) == 1:
+                _hid = int(_os_rm.environ.get("MOE_ROUTER_HID", "64") or 64)
+                self.router = nn.Sequential(
+                    nn.Linear(in_features, _hid, device=device),
+                    nn.ReLU(),
+                    nn.Linear(_hid, num_expert, device=device),
+                )
+                for _l in (self.router[0], self.router[2]):
+                    nn.init.xavier_normal_(_l.weight)
+                    nn.init.zeros_(_l.bias)
+                print("[ROUTER_MLP] idx=%d in=%d hid=%d E=%d" % (idx, in_features, _hid, num_expert), flush=True)
+            else:
+                self.router = nn.Linear(in_features, num_expert, device=device)
+                nn.init.xavier_normal_(self.router.weight)
+                nn.init.zeros_(self.router.bias)
 
         # 路由配置
         self.samplewise = samplewise
@@ -229,7 +253,10 @@ class MoEConv1dLayer(nn.Module):
 
 
     def get_trainable_params(self):
-        params = [self.experts_weight, self.weight]
+        if getattr(self, "lora_r", 0) > 0:
+            params = [self.experts_A, self.experts_B, self.weight]
+        else:
+            params = [self.experts_weight, self.weight]
         if self.has_bias:
             params.extend([self.experts_bias, self.bias])
         if hasattr(self, "router"):
@@ -336,6 +363,29 @@ class MoEConv1dLayer(nn.Module):
     def step_once(self):
         self.step += 1
 
+    def _fuse_lora(self):
+        """[CONV_LORA_PATCH] 只为被选中的专家算低秩核：B_e @ A_e，再加共享基座。"""
+        B, K = self.topks.shape
+        out_C, in_Cg, k = self.weight.shape
+        r = self.lora_r
+        A_sel = self.experts_A[self.topks]                  # [B,K,r,in_Cg,k]
+        B_sel = self.experts_B[self.topks]                  # [B,K,out_C,r]
+        D = in_Cg * k
+        delta = torch.einsum("bkor,bkrd->bkod", B_sel, A_sel.reshape(B, K, r, D))  # [B,K,out_C,D]
+        c = self.coeff.gather(1, self.topks).unsqueeze(-1).unsqueeze(-1)           # [B,K,1,1]
+        fused = (delta * c).sum(dim=1)                                             # [B,out_C,D]
+        final_weight = fused.reshape(B, out_C, in_Cg, k)
+        if not getattr(self, "no_shared", False):
+            final_weight = final_weight + self.weight.view(1, out_C, in_Cg, k)
+        if self.has_bias:
+            eb = self.experts_bias[self.topks]              # [B,K,out_C]
+            final_bias = (eb * c.squeeze(-1).squeeze(-1)).sum(dim=1)
+            if not getattr(self, "no_shared", False):
+                final_bias = final_bias + self.bias.view(1, -1)
+        else:
+            final_bias = torch.empty(0, device=self.weight.device)
+        return final_weight, final_bias
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """MoE 卷积：每条样本一次专家决策，融合一次权重后做一次分组卷积。"""
         B, in_C, L = x.shape
@@ -346,11 +396,14 @@ class MoEConv1dLayer(nn.Module):
         assert self.topks.dim() == 2 and self.coeff.dim() == 2, \
             "[SAMPLE_LEVEL] 只支持样本级 2D 路由（[B,K]/[B,E]）"
 
-        final_weight, final_bias = fuse_conv_params(
-            self.experts_weight, self.experts_bias, self.topks,
-            self.coeff, self.weight, self.bias, self.has_bias,
-            not getattr(self, "no_shared", False)
-        )
+        if getattr(self, "lora_r", 0) > 0:
+            final_weight, final_bias = self._fuse_lora()
+        else:
+            final_weight, final_bias = fuse_conv_params(
+                self.experts_weight, self.experts_bias, self.topks,
+                self.coeff, self.weight, self.bias, self.has_bias,
+                not getattr(self, "no_shared", False)
+            )
         if not getattr(self, "_sample_level_logged", False):
             print("[SAMPLE_LEVEL] 样本级路由：单次融合 + 一次普通卷积", flush=True)
             self._sample_level_logged = True
