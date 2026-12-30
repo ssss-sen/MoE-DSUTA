@@ -1,27 +1,13 @@
 """Utterance-routed residual experts for Wav2Vec2-CTC."""
 
 import math
-from typing import Tuple
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-
-
-@torch.jit.script
-def fuse_normalization(experts_weight: torch.Tensor, experts_bias: torch.Tensor,
-                       indices: torch.Tensor, coeff: torch.Tensor, weight: torch.Tensor,
-                       bias: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    batch, count = indices.shape
-    width = experts_weight.size(1)
-    selected = indices.unsqueeze(-1).expand(batch, count, width)
-    weights = experts_weight.unsqueeze(0).expand(batch, -1, -1).gather(1, selected)
-    c = coeff.gather(1, indices).unsqueeze(-1)
-    fused_weight = (weights * c).sum(1) + weight.unsqueeze(0)
-    biases = experts_bias.unsqueeze(0).expand(batch, -1, -1).gather(1, selected)
-    fused_bias = (biases * c).sum(1) + bias.unsqueeze(0)
-    return fused_weight, fused_bias
+from ..config import NUM_EXPERTS
+from .routing import RoutingHistory
 
 
 @torch.jit.script
@@ -45,33 +31,31 @@ def apply_groupnorm(x: torch.Tensor, groups: int, weight: torch.Tensor, bias: to
 
 
 class ExpertLayer(nn.Module):
-    def __init__(self, base, num_experts, frames_per_second, fast):
+    def __init__(self, base, frames_per_second, fast):
         super().__init__()
         self.base = base
         self.weight = base.weight
-        self.num_experts = num_experts
         self.frames_per_second = frames_per_second
         self.convolution = isinstance(base, nn.Conv1d)
         self.fast = fast
         self.index = None
-        self.first_topk = None
         self.has_bias = base.bias is not None
         device = self.weight.device
 
-        # all3 residuals start at zero. Keep the original random draws so
-        # seeded router initialization stays aligned with the experiment.
-        init_weight = torch.randn((num_experts, *self.weight.shape), device=device)
+        # Preserve the seeded router initialization when zeroing residuals.
+        init_weight = torch.randn((NUM_EXPERTS, *self.weight.shape), device=device)
         self.experts_weight = nn.Parameter(init_weight.mul_(0.0))
         if self.has_bias:
             self.bias = base.bias
-            init_bias = torch.randn((num_experts, *self.bias.shape), device=device)
+            init_bias = torch.randn((NUM_EXPERTS, *self.bias.shape), device=device)
             self.experts_bias = nn.Parameter(init_bias.mul_(0.0))
-        else:
-            self.register_buffer("bias", torch.empty(0, device=device))
-            self.register_buffer("experts_bias", torch.empty(0, device=device))
 
+        if not fast:
+            self.history = RoutingHistory(device)
+            self.register_buffer("window_hits", torch.zeros(NUM_EXPERTS, device=device, dtype=torch.bool),
+                                 persistent=False)
         width = base.in_channels if self.convolution else self.weight.numel()
-        self.router = nn.Linear(width, num_experts, device=device)
+        self.router = nn.Linear(width, NUM_EXPERTS, device=device)
         nn.init.xavier_normal_(self.router.weight)
         nn.init.zeros_(self.router.bias)
 
@@ -87,57 +71,44 @@ class ExpertLayer(nn.Module):
             pooled = x.mean(dim=1)
         else:
             pooled = x.mean(dim=2)
-        return self.router(pooled).softmax(dim=-1)
+        return self.history.probabilities(self.router(pooled), self.fast)
 
-    def fused_parameters(self, indices, coefficients):
-        if not self.convolution:
-            return fuse_normalization(self.experts_weight, self.experts_bias, indices,
-                                      coefficients, self.weight, self.bias)
-        batch = indices.shape[0]
-        coefficients = coefficients.gather(1, indices).unsqueeze(-1)
-        weight = self.experts_weight.flatten(1)
-        weights = weight.unsqueeze(0).expand(batch, -1, -1)
-        selected = weights.gather(1, indices.unsqueeze(-1).expand(-1, -1, weight.shape[1]))
-        weight = (selected * coefficients).sum(dim=1)
-        weight = (weight + self.weight.view(-1).unsqueeze(0)).view(batch, *self.weight.shape)
+    def residual_parameters(self):
+        yield self.experts_weight
         if self.has_bias:
-            biases = self.experts_bias.unsqueeze(0).expand(batch, -1, -1)
-            selected = biases.gather(1, indices.unsqueeze(-1).expand(-1, -1, self.bias.numel()))
-            bias = (selected * coefficients).sum(dim=1) + self.bias.unsqueeze(0)
-        else:
-            bias = self.bias
+            yield self.experts_bias
+
+    def fast_parameters(self, x):
+        if self.index is None:
+            with torch.no_grad():
+                self.index = self.probabilities(x).topk(1, dim=-1).indices.flatten()
+        weight = self.weight + self.experts_weight.index_select(0, self.index)
+        bias = self.bias + self.experts_bias.index_select(0, self.index) if self.has_bias else None
         return weight, bias
+
+    def slow_parameters(self, x):
+        probs = self.probabilities(x)
+        winner = probs.topk(1, dim=-1).indices
+        hard = torch.zeros_like(probs).scatter_(1, winner, 1.0)
+        self.window_hits.logical_or_(hard[0].bool())
+        # Top-1 in the forward pass, soft probabilities for the router gradient.
+        gate = hard + (probs - probs.detach())
+        residual = (self.experts_weight.flatten(1) * gate.T).sum(dim=0)
+        weight = self.weight + residual.view_as(self.weight)
+        bias = None
+        if self.has_bias:
+            bias = self.bias + (self.experts_bias * gate.T).sum(dim=0)
+            bias = bias.unsqueeze(0)
+        return weight.unsqueeze(0), bias
 
     def forward(self, x):
         base = self.base
-        if self.fast and self.index is not None:
-            weight = (self.weight + self.experts_weight[self.index]).unsqueeze(0)
-            bias = (self.bias + self.experts_bias[self.index]).unsqueeze(0) if self.has_bias else self.bias
-        else:
-            if self.fast:
-                with torch.no_grad():
-                    probs = self.probabilities(x)
-                    self.first_topk = probs.topk(1, dim=-1).indices
-                    coefficients = torch.zeros_like(probs).scatter_(1, self.first_topk, 1.0)
-                indices = self.first_topk
-            else:
-                probs = self.probabilities(x)
-                indices = torch.arange(self.num_experts, device=x.device).expand(x.shape[0], -1)
-                values = probs.gather(1, indices)
-                values = values / values.detach().sum(dim=-1, keepdim=True)
-                coefficients = torch.zeros_like(probs).scatter_(1, indices, values)
-            weight, bias = self.fused_parameters(indices, coefficients)
-
-        # Both branches process one utterance per forward pass.
+        weight, bias = self.fast_parameters(x) if self.fast else self.slow_parameters(x)
         if self.convolution:
-            _, channels, frames = x.shape
-            _, out_channels, group_channels, kernel = weight.shape
-            out = F.conv1d(
-                x.view(1, channels, frames), weight.view(out_channels, group_channels, kernel),
-                bias.view(out_channels) if self.has_bias else None,
+            return F.conv1d(
+                x, weight[0], bias[0] if self.has_bias else None,
                 base.stride, base.padding, base.dilation, base.groups,
             )
-            return out.view(1, out_channels, out.shape[-1])
         if isinstance(base, nn.LayerNorm):
             if self.fast:
                 return F.layer_norm(x, (x.shape[-1],), weight[0], bias[0], base.eps)

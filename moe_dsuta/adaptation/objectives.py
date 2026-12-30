@@ -4,6 +4,7 @@ import torch
 
 from ..config import BLANK_WEIGHT, ENTROPY_WEIGHT, L2_WEIGHT, NONBLANK_THRESHOLD, TEMPERATURE
 
+
 def softmax_entropy(logits):
     return -(logits.softmax(dim=-1) * logits.log_softmax(dim=-1)).sum(dim=-1)
 
@@ -14,7 +15,7 @@ def minimum_class_confusion(logits):
     weights = logits.shape[1] * weights / weights.sum()
     confusion = torch.matmul(probabilities.mul(weights.unsqueeze(-1)).transpose(2, 1), probabilities)
     confusion = confusion / confusion.sum(dim=-1, keepdim=True)
-    return (confusion.sum() - confusion[0].trace()) / 32
+    return (confusion.sum() - confusion[0].trace()) / logits.shape[-1]
 
 
 def adaptation_loss(logits, model, initial):

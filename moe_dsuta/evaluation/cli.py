@@ -1,9 +1,11 @@
-"""Evaluate the all3 MoE-DSUTA configuration."""
+"""Evaluate MoE-DSUTA on a LibriSpeech-C stream."""
 
 import argparse
 from collections import defaultdict
 from datetime import datetime
 import json
+import os
+import random
 from pathlib import Path
 import time
 
@@ -25,9 +27,12 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("results"))
     args = parser.parse_args()
 
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    torch.cuda.manual_seed_all(args.seed)
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
 

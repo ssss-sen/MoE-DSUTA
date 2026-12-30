@@ -1,1 +1,1 @@
-"""MoE-DSUTA all3."""
+"""MoE-DSUTA for continual speech recognition."""

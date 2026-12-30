@@ -1,4 +1,4 @@
-"""Command-line entry point for the main all3 configuration."""
+"""Command-line entry point for MoE-DSUTA."""
 
 from moe_dsuta.evaluation.cli import main
 

@@ -4,8 +4,6 @@ The fast--slow schedule and entropy/MCC objective follow ASR-TTA
 (https://github.com/hhhaaahhhaa/ASR-TTA).
 """
 
-from copy import deepcopy
-
 import torch
 from transformers import Wav2Vec2Processor
 
@@ -22,10 +20,14 @@ class MoEDSUTA:
         )
         self.fast = AcousticModel(model_dir, self.device, fast=True)
         self.slow = AcousticModel(model_dir, self.device, fast=False)
-        self.initial = {name: parameter.detach().clone()
-                        for name, parameter in self.fast.net.named_parameters()
-                        if parameter.requires_grad}
+        fast_params = {name: p for name, p in self.fast.net.named_parameters() if p.requires_grad}
+        self.initial = {name: p.detach().clone() for name, p in fast_params.items()}
         self.slow.net.load_state_dict(self.initial, strict=False)
+        # Include fast-only weights so their updates are discarded after each utterance.
+        slow_params = dict(self.slow.net.named_parameters())
+        self._reset_pairs = [(p, slow_params[name]) for name, p in fast_params.items()]
+        for fast, slow in zip(self.fast.experts, self.slow.experts):
+            fast.history = slow.history
         self.buffer = []
         self.fast_updates = 0
         self.slow_updates = 0
@@ -36,12 +38,11 @@ class MoEDSUTA:
             return_tensors="pt", padding="longest",
         ).to(self.device)
 
+    @torch.no_grad()
     def start_fast(self):
-        # The persistent slow state initializes the fast model for each utterance.
-        with torch.no_grad():
-            for fast, slow in zip(self.fast.trainable, self.slow.trainable):
-                fast.copy_(slow)
-        self.fast.optimizer.load_state_dict(deepcopy(self.slow.optimizer.state_dict()))
+        self.fast.optimizer.state.clear()
+        for fast, slow in self._reset_pairs:
+            fast.copy_(slow)
         self.fast.reset_routes()
 
     def update_slow(self):
@@ -51,22 +52,20 @@ class MoEDSUTA:
             logits = model.net(**self.inputs(waveform)).logits
             loss = adaptation_loss(logits, model, self.initial)
             (loss / SLOW_WINDOW).backward()
-        for parameter in model.frontend_weights:
-            parameter.grad = None
         model.optimizer.step()
         model.optimizer.zero_grad(set_to_none=True)
+        for layer in model.experts:
+            layer.history.commit()
         self.buffer.clear()
         self.slow_updates += 1
 
     def transcribe(self, waveform):
         self.start_fast()
         model = self.fast
-        for step in range(FAST_STEPS):
+        for _ in range(FAST_STEPS):
             model.optimizer.zero_grad(set_to_none=True)
             logits = model.net(**self.inputs(waveform)).logits
             adaptation_loss(logits, model, self.initial).backward()
-            if step == 0:
-                model.set_fast_routes()
             model.mask_fast_gradients()
             model.optimizer.step()
             self.fast_updates += 1

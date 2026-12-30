@@ -275,7 +275,7 @@ z
     <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="388.8" y="39.67125" transform="rotate(-0 388.8 39.67125)">Unlabeled utterance</text>
    </g>
    <g id="text_4">
-    <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="198" y="154.15125" transform="rotate(-0 198 154.15125)">Initialize from slow state</text>
+    <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="198" y="154.15125" transform="rotate(-0 198 154.15125)">Copy weights, reset AdamW</text>
    </g>
    <g id="text_5">
     <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="198" y="207.43125">Select one expert per layer</text>
@@ -287,13 +287,13 @@ z
     <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="198" y="313.99125" transform="rotate(-0 198 313.99125)">Decode CTC transcript</text>
    </g>
    <g id="text_8">
-    <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="579.6" y="154.15125" transform="rotate(-0 579.6 154.15125)">Buffer unlabeled audio</text>
+    <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="579.6" y="154.15125" transform="rotate(-0 579.6 154.15125)">Buffer five utterances</text>
    </g>
    <g id="text_9">
-    <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="579.6" y="234.07125">Fuse experts and update</text>
+    <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="579.6" y="234.07125">Update routers + active experts</text>
    </g>
    <g id="text_10">
-    <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="579.6" y="313.99125" transform="rotate(-0 579.6 313.99125)">Save persistent slow state</text>
+    <text style="font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #10253a" x="579.6" y="313.99125" transform="rotate(-0 579.6 313.99125)">Update routing history</text>
    </g>
    <g id="text_11">
     <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #315d4a" x="627.84" y="193.283437" transform="rotate(-0 627.84 193.283437)">When full</text>
